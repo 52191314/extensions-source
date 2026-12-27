@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.multisrc.madara
 
+import android.annotation.SuppressLint
 import android.util.Base64
 import android.webkit.WebResourceResponse
 import eu.kanade.tachiyomi.network.HttpException
@@ -22,11 +23,14 @@ import keiyoushi.utils.attrOrNull
 import keiyoushi.utils.comicTypeLanguage
 import keiyoushi.utils.decodeHex
 import keiyoushi.utils.evpBytesToKey
+import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.getStringOrNull
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.runWebView
 import keiyoushi.utils.toMarkdown
 import keiyoushi.utils.tryParseDate
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -224,7 +228,7 @@ abstract class MadaraBase : KeiSource() {
             ) {
                 return response
             }
-            homeArchivePath = null
+            forgetHomeArchivePath()
             val redirectedId = response.use { fallback ->
                 if (id == null) fallback.asJsoup().mangaId() else null
             }
@@ -443,23 +447,78 @@ abstract class MadaraBase : KeiSource() {
 
     /** The chapter page after its inline scripts ran, every subresource blocked, once [pageListParseSelector] matches a stable count */
     protected suspend fun renderChapterDocument(chapterUrl: String): Document {
-        val html = client.get(chapterUrl, Fetch.DOCUMENT).body.string()
+        val response = chapterClient.get(chapterUrl, Fetch.DOCUMENT, ensureSuccess = false)
+        val code: Int
+        val mitigated: String?
+        val html: String
+        response.use {
+            code = it.code
+            mitigated = it.header("cf-mitigated")
+            html = it.body.string()
+        }
+        val challenge = mitigated.equals("challenge", ignoreCase = true) || html.isCloudflareChallenge()
+        if (!challenge) {
+            if (code !in 200..299) throw HttpException(code)
+            val document = html.asJsoup(chapterUrl)
+            // Server-rendered pages already carry their images (or the encrypted page data)
+            if (
+                document.selectFirst("#chapter-protector-data") != null ||
+                document.select(pageListParseSelector).any { element ->
+                    element.selectFirst("img")?.let(::imageFromElement)?.isNotBlank() == true
+                }
+            ) {
+                return document
+            }
+        }
         val rendered = try {
             runWebView<String> {
+                if (challenge) {
+                    // The challenge's scripts and frames need to load; keep chapter images out
+                    blockImages = true
+                }
                 interceptRequest { request ->
-                    if (request.url.host == null) null else WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                    if (challenge || request.isForMainFrame) {
+                        null
+                    } else {
+                        WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                    }
                 }
                 var lastCount = 0
+                var challengeTicks = 0
+                var challengeShown = false
                 poll {
                     evaluateJs("document.querySelectorAll('$pageListParseSelector').length") { result ->
-                        val count = result.toInt()
+                        val count = result.toIntOrNull() ?: 0
                         if (count > 0 && count == lastCount) {
                             evaluateJs("document.documentElement.outerHTML") { resolve(it.parseAs()) }
+                        }
+                        if (count > 0) {
+                            challengeTicks = 0
+                            if (challengeShown) {
+                                hideFromUser()
+                                challengeShown = false
+                            }
+                        } else {
+                            evaluateJs(CHALLENGE_DETECT_SCRIPT) { detected ->
+                                if (detected == "true") {
+                                    // Let an automatic challenge pass before asking the user to tap
+                                    if (++challengeTicks >= CHALLENGE_SHOW_TICKS && !challengeShown) {
+                                        challengeShown = showToUser()
+                                    }
+                                } else {
+                                    challengeTicks = 0
+                                    if (challengeShown) {
+                                        hideFromUser()
+                                        challengeShown = false
+                                    }
+                                }
+                            }
                         }
                         lastCount = count
                     }
                 }
-                loadData(chapterUrl, html)
+                // A challenge page only renders when loaded as a navigation, with the WebView's own cookies
+                if (challenge) loadUrl(chapterUrl) else loadData(chapterUrl, html)
             }
         } catch (_: WebViewTimeoutException) {
             throw IOException(intl["pages_render_error"])
@@ -469,6 +528,30 @@ abstract class MadaraBase : KeiSource() {
             throw IOException(e.message, e)
         }
         return rendered.asJsoup(chapterUrl)
+    }
+
+    @SuppressLint("KeiCloudflareCheck")
+    private fun String.isCloudflareChallenge(): Boolean {
+        if (contains("Just a moment...", ignoreCase = true)) return true
+        if (contains("id=\"challenge-form\"") || contains("id=\"cf-challenge-running\"")) return true
+        return contains("window._cf_chl_opt")
+    }
+
+    private val viewCountClient by lazy {
+        client.newBuilder()
+            .apply {
+                interceptors().removeAll {
+                    it.javaClass.simpleName in FIRE_AND_FORGET_EXCLUDED_INTERCEPTORS
+                }
+            }
+            .build()
+    }
+
+    // Reader render runs its own WebView with the user's screen when a challenge needs interaction
+    private val chapterClient by lazy {
+        client.newBuilder()
+            .apply { interceptors().removeAll { it.javaClass.simpleName == "CloudflareInterceptor" } }
+            .build()
     }
 
     private fun enqueueViewCount(document: Document) {
@@ -499,7 +582,7 @@ abstract class MadaraBase : KeiSource() {
             .post(body)
             .fetch(Fetch.XHR.from(document.location()))
             .build()
-        client.newCall(request).enqueue(
+        viewCountClient.newCall(request).enqueue(
             object : Callback {
                 override fun onFailure(call: Call, e: IOException) = Unit
                 override fun onResponse(call: Call, response: Response) = response.close()
@@ -561,18 +644,38 @@ abstract class MadaraBase : KeiSource() {
 
     @Volatile
     private var homeArchivePath: String? = null
+    private val archivePathLock = Mutex()
+    private val sourcePreferences by getPreferencesLazy()
 
     protected suspend fun archivePath(): String {
         if (!archivePathFromHome) return "/$mangaSubString/"
-        homeArchivePath?.let { return it }
-        val link = client.get(baseUrl, Fetch.DOCUMENT).asJsoup()
-            .select(archiveSelector()).firstNotNullOfOrNull { it.selectFirst(archiveUrlSelector)?.attrOrNull("abs:href") }
-            ?: error("Couldn't find the series list on the site's home page")
-        return "/${link.toHttpUrl().pathSegments.first()}/".also { homeArchivePath = it }
+        val prefs = sourcePreferences
+        (homeArchivePath ?: prefs.getString(HOME_ARCHIVE_PATH_KEY, null))?.let {
+            homeArchivePath = it
+            return it
+        }
+        return archivePathLock.withLock {
+            (homeArchivePath ?: prefs.getString(HOME_ARCHIVE_PATH_KEY, null))?.let {
+                homeArchivePath = it
+                return@withLock it
+            }
+            val link = client.get(baseUrl, Fetch.DOCUMENT).asJsoup()
+                .select(archiveSelector()).firstNotNullOfOrNull { it.selectFirst(archiveUrlSelector)?.attrOrNull("abs:href") }
+                ?: error("Couldn't find the series list on the site's home page")
+            "/${link.toHttpUrl().pathSegments.first()}/".also {
+                homeArchivePath = it
+                prefs.edit().putString(HOME_ARCHIVE_PATH_KEY, it).apply()
+            }
+        }
+    }
+
+    private fun forgetHomeArchivePath() {
+        homeArchivePath = null
+        sourcePreferences.edit().remove(HOME_ARCHIVE_PATH_KEY).apply()
     }
 
     private fun String.underHomeArchivePath(): String {
-        val archivePath = homeArchivePath ?: return this
+        val archivePath = homeArchivePath ?: sourcePreferences.getString(HOME_ARCHIVE_PATH_KEY, null)?.also { homeArchivePath = it } ?: return this
         return baseUrl.toHttpUrl().resolve(this)!!.newBuilder().setPathSegment(0, archivePath.trim('/')).build().encodedPath
     }
 
@@ -736,6 +839,20 @@ abstract class MadaraBase : KeiSource() {
         private val MONTH_DAY_REGEX = Regex("""(\d{2})/(\d{2})""")
         private val TYPE_SUFFIX_REGEX = Regex("""\s*>>(?:\s*\S+)?$""")
         private val WORDPRESS_SIZE_REGEX = Regex("""-\d+x\d+(?=\.\w+$)""")
+        private const val HOME_ARCHIVE_PATH_KEY = "home_archive_path"
+        private const val CHALLENGE_SHOW_TICKS = 3
+        private const val CHALLENGE_DETECT_SCRIPT = """(() => {
+            const title = (document.title || '').toLowerCase();
+            return title.includes('just a moment') ||
+                title.includes('attention required') ||
+                title.includes('checking your browser') ||
+                !!document.querySelector('#challenge-form, #challenge-running, #cf-challenge-running, #challenge-stage, iframe[src*="challenges.cloudflare.com"]');
+        })()"""
+        private val FIRE_AND_FORGET_EXCLUDED_INTERCEPTORS = setOf(
+            "CloudflareInterceptor",
+            "WebShieldInterceptor",
+            "ReaderCheckInterceptor",
+        )
 
         // Keywords must not be preceded by a letter or vowel mark, otherwise "ay" matches inside "mayıs", "may" and "days",
         // and "นาที" (minute) inside "วินาที" (second)

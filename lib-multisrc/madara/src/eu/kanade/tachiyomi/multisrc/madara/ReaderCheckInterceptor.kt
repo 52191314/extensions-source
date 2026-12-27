@@ -41,7 +41,10 @@ internal class ReaderCheckInterceptor(private val errorMessage: String) : Interc
                 }
                 val body = TurnstileVerify(token).toJsonRequestBody()
                 val verify = request.newBuilder().url(endpoint).post(body).fetch(Fetch.XHR.from(request.url)).build()
-                chain.proceed(verify).close()
+                val verified = chain.proceed(verify)
+                val verifyCode = verified.code
+                verified.close()
+                if (verifyCode !in 200..299) throw IOException(errorMessage)
                 verifiedAt = TimeSource.Monotonic.markNow()
             }
         }

@@ -25,7 +25,12 @@ internal class WebShieldInterceptor(
     private val answerClient by lazy {
         client().newBuilder()
             .followRedirects(false)
-            .apply { interceptors().removeAll { it is WebShieldInterceptor } }
+            .apply {
+                interceptors().removeAll {
+                    it is WebShieldInterceptor ||
+                        it.javaClass.simpleName in setOf("CloudflareInterceptor", "ReaderCheckInterceptor")
+                }
+            }
             .addNetworkInterceptor(::hostOnlyCookie)
             .build()
     }
@@ -67,8 +72,7 @@ internal class WebShieldInterceptor(
             .removeHeader("X-Requested-With")
             .fetch(Fetch.DOCUMENT.from(request.url))
             .build()
-        answerClient.newCall(answer).execute().close()
-        return true
+        return answerClient.newCall(answer).execute().use { it.isSuccessful || it.isRedirect }
     }
 
     // Image hosts answer image requests with 415 and show their check only to a navigation
