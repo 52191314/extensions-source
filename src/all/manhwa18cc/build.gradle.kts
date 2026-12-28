@@ -6,7 +6,7 @@ plugins {
 
 keiyoushi {
     name = "Manhwa18.cc"
-    versionCode = 65
+    versionCode = 66
     contentWarning = ContentWarning.NSFW
     theme = "yiimadara"
 

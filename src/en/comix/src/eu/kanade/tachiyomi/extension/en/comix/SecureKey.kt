@@ -10,6 +10,11 @@ object SecureKey {
     suspend fun read(baseUrl: String, source: String): SiteKey? {
         val result = try {
             runWebView<String>(timeout = READ_TIMEOUT) {
+                // The WebView's own UA has "; wv" and "Version/4.0"; send the Chrome UA of the same engine version
+                val chromeMajor = WEBVIEW_CHROME_VERSION.find(userAgent)?.groupValues?.get(1)
+                if (chromeMajor != null) {
+                    userAgent = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeMajor.0.0.0 Mobile Safari/537.36"
+                }
                 poll {
                     evaluateJs(FIND_KEY) { value -> value.parseAs<String?>()?.let(::resolve) }
                 }
@@ -23,6 +28,7 @@ object SecureKey {
     }
 
     private val READ_TIMEOUT = 20.seconds
+    private val WEBVIEW_CHROME_VERSION = Regex("""Chrome/(\d+)""")
 
     private const val RECORD_HOLDERS = """
         const keyHolders = new Set();

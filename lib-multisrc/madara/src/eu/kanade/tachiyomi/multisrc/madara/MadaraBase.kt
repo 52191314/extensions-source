@@ -460,18 +460,22 @@ abstract class MadaraBase : KeiSource() {
         if (!challenge) {
             if (code !in 200..299) throw HttpException(code)
             val document = html.asJsoup(chapterUrl)
-            // Server-rendered pages already carry their images (or the encrypted page data)
-            if (
-                document.selectFirst("#chapter-protector-data") != null ||
-                document.select(pageListParseSelector).any { element ->
-                    element.selectFirst("img")?.let(::imageFromElement)?.isNotBlank() == true
-                }
-            ) {
+            // Server-rendered pages already carry every page (or the encrypted page data)
+            val pageElements = document.select(pageListParseSelector)
+            val pagesResolved = pageElements.isNotEmpty() && pageElements.all { element ->
+                element.selectFirst("img")?.let(::imageFromElement)?.isNotBlank() == true
+            }
+            if (document.selectFirst("#chapter-protector-data") != null || pagesResolved) {
                 return document
             }
         }
         val rendered = try {
             runWebView<String> {
+                // The WebView's own UA has "; wv" and "Version/4.0"; send the Chrome UA of the same engine version
+                val chromeMajor = WEBVIEW_CHROME_VERSION.find(userAgent)?.groupValues?.get(1)
+                if (chromeMajor != null) {
+                    userAgent = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeMajor.0.0.0 Mobile Safari/537.36"
+                }
                 if (challenge) {
                     // The challenge's scripts and frames need to load; keep chapter images out
                     blockImages = true
@@ -533,6 +537,7 @@ abstract class MadaraBase : KeiSource() {
     @SuppressLint("KeiCloudflareCheck")
     private fun String.isCloudflareChallenge(): Boolean {
         if (contains("Just a moment...", ignoreCase = true)) return true
+        if (contains("Performing security verification", ignoreCase = true)) return true
         if (contains("id=\"challenge-form\"") || contains("id=\"cf-challenge-running\"")) return true
         return contains("window._cf_chl_opt")
     }
@@ -841,11 +846,15 @@ abstract class MadaraBase : KeiSource() {
         private val WORDPRESS_SIZE_REGEX = Regex("""-\d+x\d+(?=\.\w+$)""")
         private const val HOME_ARCHIVE_PATH_KEY = "home_archive_path"
         private const val CHALLENGE_SHOW_TICKS = 3
+        private val WEBVIEW_CHROME_VERSION = Regex("""Chrome/(\d+)""")
         private const val CHALLENGE_DETECT_SCRIPT = """(() => {
             const title = (document.title || '').toLowerCase();
+            const text = (document.body && document.body.innerText || '').toLowerCase();
             return title.includes('just a moment') ||
                 title.includes('attention required') ||
                 title.includes('checking your browser') ||
+                title.includes('performing security verification') ||
+                text.includes('performing security verification') ||
                 !!document.querySelector('#challenge-form, #challenge-running, #cf-challenge-running, #challenge-stage, iframe[src*="challenges.cloudflare.com"]');
         })()"""
         private val FIRE_AND_FORGET_EXCLUDED_INTERCEPTORS = setOf(

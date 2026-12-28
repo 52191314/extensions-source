@@ -6,7 +6,7 @@ plugins {
 
 keiyoushi {
     name = "Buon Dua"
-    versionCode = 13
+    versionCode = 14
     contentWarning = ContentWarning.NSFW
 
     source {

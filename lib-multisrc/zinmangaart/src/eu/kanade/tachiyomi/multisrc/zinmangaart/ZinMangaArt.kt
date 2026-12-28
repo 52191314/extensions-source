@@ -232,8 +232,12 @@ abstract class ZinMangaArt : KeiSource() {
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val document = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
-        return document.select(".reading-content .page-break img").mapIndexed { index, image ->
-            Page(index, imageUrl = image.absUrl("src"))
+        return document.select(".reading-content .page-break img").mapIndexedNotNull { index, image ->
+            val imageUrl = image.absUrl("data-src")
+                .ifBlank { image.absUrl("data-lazy-src") }
+                .ifBlank { image.absUrl("data-original") }
+                .ifBlank { image.absUrl("src") }
+            imageUrl.takeIf(String::isNotBlank)?.let { Page(index, imageUrl = it) }
         }
     }
 

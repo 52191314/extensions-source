@@ -6,7 +6,7 @@ plugins {
 
 keiyoushi {
     name = "Omega Scans"
-    versionCode = 19
+    versionCode = 20
     contentWarning = ContentWarning.NSFW
     theme = "heancms"
 
